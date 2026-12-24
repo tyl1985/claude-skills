@@ -8,6 +8,8 @@ import websocket
 
 CDP = "http://127.0.0.1:9222"
 
+SELECTOR = 'a[href*="/p/"], a[href*="/reel/"]'
+
 def ws():
     ver = json.loads(urllib.request.urlopen(CDP + "/json/version", timeout=5).read())
     return websocket.create_connection(ver["webSocketDebuggerUrl"], timeout=30, max_size=None)
@@ -27,6 +29,8 @@ class CDPClient:
                 return r.get("result", {})
     def evaluate(self, expr, session_id):
         r = self.send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, session_id)
+        if r.get("exceptionDetails"):
+            raise RuntimeError(r["exceptionDetails"].get("text", "JS error") + ": " + str(r["exceptionDetails"].get("exception", {}))[:200])
         return r.get("result", {}).get("value")
 
 def main():
@@ -39,20 +43,21 @@ def main():
     c = CDPClient()
     tgt = c.send("Target.createTarget", {"url": f"https://www.instagram.com/{a.profile}/"})
     tid = tgt["targetId"]
-    att = c.send("Target.attachToTarget", {"targetId": tid, "flatten": True})
-    sid = att["sessionId"]
+    sid = c.send("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
     time.sleep(6)
 
-    prev, hrefs = -1, []
+    prev = -1
     for i in range(a.max_scrolls):
-        n = c.evaluate("document.querySelectorAll('a[href*=\'/p/\'], a[href*=\'/reel/\']').length", sid)
-        if n == prev and i > 3:
+        n = c.evaluate(f"document.querySelectorAll('{SELECTOR}').length", sid)
+        if n is not None and n == prev and i > 3:
             break
         prev = n
         c.evaluate("window.scrollBy(0, document.body.scrollHeight)", sid)
         time.sleep(2.5)
 
-    hrefs = c.evaluate("JSON.stringify([...new Set([...document.querySelectorAll('a[href*=\'/p/\'], a[href*=\'/reel/\']')].map(a => a.getAttribute('href')))])", sid)
+    hrefs = c.evaluate(
+        'JSON.stringify([...new Set([...document.querySelectorAll(' + "'" + SELECTOR + "'" + ')]'
+        '.map(a => a.getAttribute("href")))])', sid)
     hrefs = json.loads(hrefs) if hrefs else []
     c.send("Target.closeTarget", {"targetId": tid})
 

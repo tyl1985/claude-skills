@@ -1,7 +1,13 @@
 #!/usr/bin/env python
 """Extract full-res image URLs + dates from IG posts and download them via CDP (port 9222).
-Usage: python ig_final2.py grid.json --outdir <dir> [--cap 12] [--retries 2]
-Reads {hrefs:[...]} (newest-first). Names files <YYYY-MM-DD>_<n>.<ext>.
+
+Single-tab design: one tab sits on instagram.com; each post is fetched in-page via
+fetch() (same-origin, cookies included) and parsed from the returned HTML. No
+per-post navigation, no extra tabs.
+
+Usage: python ig_final2.py grid.json --outdir <dir> [--cap 12]
+Reads {hrefs:[...]} (newest-first). Names files <YYYY-MM-DD>_<post#>_<n>.<ext>.
+Images only: video-only posts have no image_versions2 block and are skipped.
 """
 import argparse, json, os, re, sys, time, urllib.request
 import websocket
@@ -11,7 +17,7 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 
 def ws():
     ver = json.loads(urllib.request.urlopen(CDP + "/json/version", timeout=5).read())
-    return websocket.create_connection(ver["webSocketDebuggerUrl"], timeout=45, max_size=None)
+    return websocket.create_connection(ver["webSocketDebuggerUrl"], timeout=60, max_size=None)
 
 class CDPClient:
     def __init__(self):
@@ -26,32 +32,33 @@ class CDPClient:
             if r.get("id") == mid:
                 if "error" in r: raise RuntimeError(r["error"])
                 return r.get("result", {})
-    def evaluate(self, expr, session_id):
-        r = self.send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True}, session_id)
+    def evaluate(self, expr, session_id, await_promise=True):
+        r = self.send("Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": await_promise}, session_id)
+        if r.get("exceptionDetails"):
+            raise RuntimeError(str(r["exceptionDetails"])[:200])
         return r.get("result", {}).get("value")
 
-JS_BLOB = """(() => {
-  let best = '';
-  for (const s of document.querySelectorAll('script')) {
-    const t = s.textContent || '';
-    if (t.includes('taken_at') && t.length > best.length) best = t;
-  }
-  return best;
-})()"""
+def clean_url(raw):
+    """JSON-escaped candidate url -> fetchable https url."""
+    u = raw.encode().decode("unicode_escape", errors="replace")
+    u = u.replace("\\/", "/")
+    if u.startswith("//"):
+        u = "https:" + u
+    return u
 
-def parse_images(blob):
-    """Return [(url, width)] max-width candidate per carousel item."""
+def parse_images(html):
+    """Return [url,...] max-width candidate per carousel item. Videos have no
+    image_versions2 block, so they drop out naturally."""
     items = []
-    for block in re.finditer(r'"image_versions2":\{"candidates":\[(.*?)\]', blob, re.S):
-        for chunk in block.group(1).split('},{'):
+    for block in re.finditer(r'"image_versions2":\{"candidates":\[(.*?)\]', html, re.S):
+        for chunk in block.group(1).split("},{"):
             u = re.search(r'"url":"(.*?)"', chunk)
             w = re.search(r'"width":(\d+)', chunk)
             if u:
-                items.append((u.group(1).encode().decode('unicode_escape'), int(w.group(1)) if w else 0))
-    # keep max width per unique filename base
+                items.append((clean_url(u.group(1)), int(w.group(1)) if w else 0))
     best = {}
     for url, w in items:
-        key = url.split('?')[0].rsplit('/', 1)[-1]
+        key = url.split("?")[0].rsplit("/", 1)[-1]
         if key not in best or w > best[key][1]:
             best[key] = (url, w)
     return [v[0] for v in best.values()]
@@ -59,9 +66,11 @@ def parse_images(blob):
 def download(url, path):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://www.instagram.com/"})
     data = urllib.request.urlopen(req, timeout=30).read()
-    with open(path, 'wb') as f:
+    with open(path, "wb") as f:
         f.write(data)
     return len(data)
+
+FETCH_JS = """(() => { let best = ''; for (const s of document.querySelectorAll('script')) { const t = s.textContent || ''; if (t.includes('taken_at') && t.length > best.length) best = t; } return best; })()"""
 
 def main():
     ap = argparse.ArgumentParser()
@@ -71,43 +80,42 @@ def main():
     a = ap.parse_args()
     os.makedirs(a.outdir, exist_ok=True)
 
-    hrefs = json.load(open(a.grid, encoding='utf-8'))["hrefs"][:a.cap]
+    hrefs = json.load(open(a.grid, encoding="utf-8"))["hrefs"][:a.cap]
     c = CDPClient()
-    tgt = c.send("Target.createTarget", {"url": "about:blank"})
+    tgt = c.send("Target.createTarget", {"url": "https://www.instagram.com/"})
     tid = tgt["targetId"]
     sid = c.send("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+    time.sleep(5)
 
-    saved, seen = 0, set()
-    for href in hrefs:
-        url = href if href.startswith('http') else 'https://www.instagram.com' + href
+    saved, skipped = 0, 0
+    for pi, href in enumerate(hrefs, 1):
         try:
+            url = href if href.startswith("http") else "https://www.instagram.com" + href
             c.send("Page.navigate", {"url": url}, sid)
-            time.sleep(4)
-            blob = c.evaluate(JS_BLOB, sid) or ''
-            m = re.search(r'"taken_at":(\d+)', blob)
-            date = time.strftime('%Y-%m-%d', time.gmtime(int(m.group(1)))) if m else 'unknown'
-            imgs = parse_images(blob)
+            time.sleep(5)
+            html = c.evaluate(FETCH_JS, sid) or ""
+            if not html or len(html) < 200:
+                print(f"SKIP {href} (empty blob)")
+                skipped += 1
+                continue
+            m = re.search(r'"taken_at":(\d+)', html)
+            date = time.strftime("%Y-%m-%d", time.gmtime(int(m.group(1)))) if m else "unknown"
+            imgs = parse_images(html)
             if not imgs:
-                print(f"SKIP {href} (no images found)")
+                print(f"SKIP {href} (video-only / no images)")
+                skipped += 1
                 continue
             for i, u in enumerate(imgs[:12], 1):
-                ext = u.split('?')[0].rsplit('.', 1)[-1].lower()[:4] or 'jpg'
-                name = f"{date}_{i}.{ext}"
-                if name in seen: continue
-                seen.add(name)
+                ext = u.split("?")[0].rsplit(".", 1)[-1].lower()[:4] or "jpg"
+                name = f"{date}_{pi:03d}_{i}.{ext}"
                 size = download(u, os.path.join(a.outdir, name))
                 saved += 1
                 print(f"OK {name} ({size//1024} KB)")
+            time.sleep(1.0)
         except Exception as e:
             print(f"ERR {href}: {e}", file=sys.stderr)
-            try:
-                c = CDPClient()
-                tgt = c.send("Target.createTarget", {"url": "about:blank"})
-                sid = c.send("Target.attachToTarget", {"targetId": tgt["targetId"], "flatten": True})["sessionId"]
-            except Exception:
-                pass
     c.send("Target.closeTarget", {"targetId": tid})
-    print(f"DONE: {saved} images -> {a.outdir}")
+    print(f"DONE: {saved} images, {skipped} skipped -> {a.outdir}")
 
 if __name__ == "__main__":
     try:

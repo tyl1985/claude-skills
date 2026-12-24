@@ -2,7 +2,7 @@
 name: instagram-image-grab
 description: "Grab Instagram post images via the Agent Reach browser CDP."
 metadata:
-  version: "1.1"
+  version: "1.2"
 ---
 
 # Instagram image grab (Agent Reach browser)
@@ -30,11 +30,13 @@ Scripts bundled in this skill: `scripts/ig_grid.py` (profile grid → post hrefs
    - finditer `"image_versions2":{"candidates":\[(.*?)]` — one block per carousel item
    - split block on `},{`, per item pull `"url"` and `"width"` SEPARATELY (width does not always follow url; a combined regex silently yields 1-12 KB thumbnails)
    - keep max-width candidate per item, dedupe by filename, cap ~12
-4. **Download**: `python scripts/ig_final2.py grid.json --outdir <dir> [--cap 12]`. urllib with UA + `Referer: https://www.instagram.com/`; CDN URLs (fbcdn.net / scontent) work cookieless. Files named `<YYYY-MM-DD>_<n>.<ext>`.
+4. **Download**: `python scripts/ig_final2.py grid.json --outdir <dir> [--cap 12]`. One tab, navigated post-by-post (no per-post tabs). urllib with UA + `Referer: https://www.instagram.com/`; CDN URLs (fbcdn.net / scontent) work cookieless. Files named `<YYYY-MM-DD>_<post#>_<n>.<ext>`.
 
 ## Pitfalls
 
 - `document.querySelector('article img')` returns nothing on current IG post pages — no `<article>` element. Use the blob route.
+- `fetch(postUrl)` returns only the app shell (~730 KB, no post data) — IG loads post JSON via JS. Navigate the tab to the post and read the rendered `<script>` blob instead.
+- Candidate URLs are JSON-escaped (`https:\/\/scontent...`): unescape `\/` → `/` before downloading, or urllib fails with "no host given". Add `https:` prefix for protocol-relative URLs.
 - Windows: `/tmp/...` paths land in `C:\tmp\`. Pass Windows-style paths to scripts.
 - Websocket drops mid-run when the browser closes: scripts wrap each post in reconnect (re-fetch `/json/version`, reconnect, retry). If 9222 is fully dead, run `agent-reach browser setup` and resume.
 - Profile says 85 posts but grid may load fewer; grid order newest-first means the top href is the newest post — one post's date settles "does month X have anything".
